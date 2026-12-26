@@ -6491,37 +6491,224 @@ if (vcSkipCustomInput) {
     setSkipStepSeconds(vcSkipCustomInput.value, { showToast: true, silentIfUnchanged: true });
   });
 }
+let activeDownloadController = null;
+
+function setDownloadButtonLabel(text) {
+  if (!vcDownloadBtn) return;
+  const span = vcDownloadBtn.querySelector('span');
+  if (span) span.textContent = text;
+}
+
+function setDownloadStatus(text) {
+  if (!vcDownloadInfo) return;
+  vcDownloadInfo.textContent = text;
+  vcDownloadInfo.classList.remove('hidden');
+}
+
+function triggerBlobDownload(blob, filename) {
+  const blobUrl = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = blobUrl;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  setTimeout(() => URL.revokeObjectURL(blobUrl), 60000);
+}
+
+async function fetchTextWithProxyFallback(url, signal) {
+  try {
+    const r = await fetch(url, { signal });
+    if (r.ok) return { text: await r.text(), baseUrl: url, usedProxy: false };
+    if (r.status === 410 || r.status === 403 || r.status === 404) {
+      return { text: null, status: r.status, usedProxy: false };
+    }
+  } catch (e) {
+    if (e.name === 'AbortError') throw e;
+  }
+  const proxyUrl = `/api/hls-proxy?url=${encodeURIComponent(url)}`;
+  const r2 = await fetch(proxyUrl, { signal });
+  if (!r2.ok) return { text: null, status: r2.status, usedProxy: true };
+  return { text: await r2.text(), baseUrl: url, usedProxy: true };
+}
+
+async function fetchSegmentWithProxyFallback(url, signal, preferProxy) {
+  const tryFetch = async target => {
+    const r = await fetch(target, { signal });
+    if (!r.ok) return { ok: false, status: r.status };
+    const buf = new Uint8Array(await r.arrayBuffer());
+    return { ok: true, data: buf };
+  };
+  if (preferProxy) {
+    return tryFetch(`/api/hls-proxy?url=${encodeURIComponent(url)}`);
+  }
+  try {
+    const direct = await tryFetch(url);
+    if (direct.ok || direct.status === 410 || direct.status === 404) return direct;
+  } catch (e) {
+    if (e.name === 'AbortError') throw e;
+  }
+  return tryFetch(`/api/hls-proxy?url=${encodeURIComponent(url)}`);
+}
+
+function pickBestHlsVariant(masterText, baseUrl) {
+  const lines = masterText.split(/\r?\n/);
+  let best = null;
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i].trim();
+    if (!line.startsWith('#EXT-X-STREAM-INF:')) continue;
+    const bwMatch = line.match(/BANDWIDTH=(\d+)/i);
+    const resMatch = line.match(/RESOLUTION=\d+x(\d+)/i);
+    const score = (resMatch ? Number(resMatch[1]) * 100000 : 0) + (bwMatch ? Number(bwMatch[1]) : 0);
+    let uri = '';
+    for (let j = i + 1; j < lines.length; j++) {
+      const next = lines[j].trim();
+      if (!next) continue;
+      if (!next.startsWith('#')) {
+        uri = next;
+        break;
+      }
+    }
+    if (uri && (!best || score > best.score)) {
+      best = { score, url: new URL(uri, baseUrl).href };
+    }
+  }
+  return best ? best.url : null;
+}
+
 if (vcDownloadBtn) {
-  vcDownloadBtn.addEventListener('click', () => {
+  vcDownloadBtn.addEventListener('click', async () => {
+    if (activeDownloadController) {
+      activeDownloadController.abort();
+      activeDownloadController = null;
+      setDownloadButtonLabel('Скачать видео / серию');
+      setDownloadStatus('Загрузка отменена.');
+      showPlayerOsd('Загрузка отменена');
+      return;
+    }
+
     const item = state.currentItem;
     if (!item) return;
     const activeEp = getActiveEpisodeObj(item);
     const streamUrl = (activeEp?.streamType === 'mp4' ? (activeEp.mp4Hd || activeEp.mp4Std) : '') ||
       activeEp?.rawHls || activeEp?.hlsUrl || (html5Video && html5Video.src ? html5Video.src : '');
     const isEpisodic = item.type === 'series' || item.type === 'anime' || item.type === 'cartoon';
-    const title = `${item.title}${isEpisodic ? `_S${state.selectedSeason}E${state.selectedEpisode}` : ''}`;
-    if (!streamUrl) {
-      showPlayerOsd('Ссылка на поток не найдена');
+    const rawTitle = `${item.title}${isEpisodic ? `_S${state.selectedSeason}E${state.selectedEpisode}` : ''}`;
+    const safeTitle = rawTitle.replace(/[^\w\dа-яА-ЯёЁ\s._-]/g, '_').trim() || 'video';
+
+    if (!streamUrl || streamUrl.startsWith('blob:')) {
+      const fallbackUrl = activeEp?.rawHls || activeEp?.hlsUrl || '';
+      if (!fallbackUrl) {
+        showPlayerOsd('Ссылка на поток не найдена');
+        return;
+      }
+      setDownloadStatus('Поток ещё готовится — подождите пару секунд и нажмите снова.');
       return;
     }
-    const isMp4 = /\.mp4(\?|$|#)/i.test(streamUrl);
-    const ext = isMp4 ? '.mp4' : '.m3u8';
-    const downloadUrl = `/api/download-stream?url=${encodeURIComponent(streamUrl)}&title=${encodeURIComponent(title)}`;
-    const a = document.createElement('a');
-    a.href = downloadUrl;
-    a.download = `${title}${ext}`;
-    a.target = '_blank';
-    document.body.appendChild(a);
-    a.click();
-    document.body.removeChild(a);
-    if (navigator.clipboard && navigator.clipboard.writeText) {
-      navigator.clipboard.writeText(streamUrl).catch(() => {});
+
+    const isMp4 = /\.mp4(\?|$|#)/i.test(streamUrl) && !/\.m3u8(\?|$|#)/i.test(streamUrl);
+    if (isMp4) {
+      const downloadUrl = `/api/download-stream?url=${encodeURIComponent(streamUrl)}&title=${encodeURIComponent(safeTitle)}`;
+      const a = document.createElement('a');
+      a.href = downloadUrl;
+      a.download = `${safeTitle}.mp4`;
+      a.target = '_blank';
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      setDownloadStatus('Скачивание MP4 запущено.');
+      showPlayerOsd('Загрузка MP4 запущена');
+      return;
     }
-    if (vcDownloadInfo) {
-      vcDownloadInfo.textContent = 'Файл загружается. Ссылка на поток скопирована в буфер.';
-      vcDownloadInfo.classList.remove('hidden');
+
+    const controller = new AbortController();
+    activeDownloadController = controller;
+    setDownloadButtonLabel('Отменить загрузку');
+    setDownloadStatus('Получаем список фрагментов видео...');
+    showPlayerOsd('Подготовка загрузки...');
+
+    try {
+      let playlistRes = await fetchTextWithProxyFallback(streamUrl, controller.signal);
+      if (!playlistRes.text) {
+        throw new Error(playlistRes.status === 410
+          ? 'Ссылка устарела (410). Обновите страницу или выберите другой источник.'
+          : `Не удалось загрузить плейлист (HTTP ${playlistRes.status || 'ошибка'}).`);
+      }
+
+      let mediaUrl = streamUrl;
+      let mediaText = playlistRes.text;
+      let preferProxy = playlistRes.usedProxy;
+
+      if (mediaText.includes('#EXT-X-STREAM-INF')) {
+        const variantUrl = pickBestHlsVariant(mediaText, playlistRes.baseUrl);
+        if (!variantUrl) {
+          throw new Error('Не найден видеопоток в плейлисте.');
+        }
+        mediaUrl = variantUrl;
+        const varRes = await fetchTextWithProxyFallback(mediaUrl, controller.signal);
+        if (!varRes.text) {
+          throw new Error(varRes.status === 410
+            ? 'Ссылка устарела (410). Обновите страницу или выберите другой источник.'
+            : `Не удалось загрузить видеопоток (HTTP ${varRes.status || 'ошибка'}).`);
+        }
+        mediaText = varRes.text;
+        preferProxy = preferProxy || varRes.usedProxy;
+      }
+
+      const segments = mediaText
+        .split(/\r?\n/)
+        .map(l => l.trim())
+        .filter(l => l && !l.startsWith('#'))
+        .map(l => new URL(l, mediaUrl).href);
+
+      if (segments.length === 0) {
+        throw new Error('В плейлисте не найдено фрагментов видео.');
+      }
+
+      const chunks = [];
+      let totalBytes = 0;
+      let failedCount = 0;
+      let saw410 = false;
+
+      for (let i = 0; i < segments.length; i++) {
+        const segRes = await fetchSegmentWithProxyFallback(segments[i], controller.signal, preferProxy);
+        if (segRes.ok) {
+          chunks.push(segRes.data);
+          totalBytes += segRes.data.byteLength;
+        } else {
+          failedCount++;
+          if (segRes.status === 410) saw410 = true;
+          if (chunks.length === 0 && failedCount >= 3) {
+            throw new Error(saw410
+              ? 'Этот источник защищён (410 Gone) — выберите AniLibria / AnimeVost или другой источник.'
+              : `Источник не отдаёт фрагменты видео (HTTP ${segRes.status || 'ошибка'}).`);
+          }
+        }
+        const pct = Math.round(((i + 1) / segments.length) * 100);
+        const mb = (totalBytes / (1024 * 1024)).toFixed(1);
+        setDownloadStatus(`Загрузка: ${pct}% (${i + 1}/${segments.length}) • ${mb} МБ`);
+      }
+
+      if (chunks.length === 0) {
+        throw new Error('Не удалось скачать ни одного фрагмента видео.');
+      }
+
+      const blob = new Blob(chunks, { type: 'video/mp2t' });
+      triggerBlobDownload(blob, `${safeTitle}.ts`);
+      const mb = (totalBytes / (1024 * 1024)).toFixed(1);
+      setDownloadStatus(`Готово! Сохранено ${mb} МБ (${safeTitle}.ts).`);
+      showPlayerOsd(`Сохранено: ${mb} МБ`);
+    } catch (err) {
+      if (err && err.name === 'AbortError') return;
+      const msg = err?.message || 'Ошибка при загрузке видео.';
+      setDownloadStatus(msg);
+      showPlayerOsd(msg);
+    } finally {
+      if (activeDownloadController === controller) {
+        activeDownloadController = null;
+        setDownloadButtonLabel('Скачать видео / серию');
+      }
     }
-    showPlayerOsd('📥 Загрузка видео запущена');
   });
 }
 
