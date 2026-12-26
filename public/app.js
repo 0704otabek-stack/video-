@@ -6640,6 +6640,10 @@ if (vcDownloadBtn) {
       let preferProxy = playlistRes.usedProxy;
 
       if (mediaText.includes('#EXT-X-STREAM-INF')) {
+        const hasSeparateAudio = /^#EXT-X-MEDIA:[^\r\n]*TYPE=AUDIO[^\r\n]*URI="[^"]+"/im.test(mediaText);
+        if (hasSeparateAudio) {
+          throw new Error('В этом источнике видео и звук идут отдельно — файл .ts получился бы без звука. Переключите источник (например, на AniLibria или AnimeVost).');
+        }
         const variantUrl = pickBestHlsVariant(mediaText, playlistRes.baseUrl);
         if (!variantUrl) {
           throw new Error('Не найден видеопоток в плейлисте.');
